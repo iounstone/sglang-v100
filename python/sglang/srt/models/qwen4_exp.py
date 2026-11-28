@@ -14,39 +14,39 @@ import sympy
 # SGLANG_PROFILE_STAGES=1 records per-stage CUDA events for decode batches and
 # dumps the averages when the engine shuts down.
 _PROFILE_ON = os.environ.get("SGLANG_PROFILE_STAGES", "0") == "1"
-_PROFILE_LOG: list = []
+_PROFILE_LOG: dict = {}
+_PROFILE_LAYER_KIND: list = []
 _PROFILE_NAMES = ("ple+prep", "attn", "attn_finish", "ffn")
 
 
 def _profile_report() -> None:
-    """Print the mean per-stage cost of the recorded decode steps."""
-    n = len(_PROFILE_LOG)
-    if n == 0:
+    """Print the mean per-stage cost, grouped by decoder layer kind."""
+    if not _PROFILE_LOG:
         print("[profile] no decode steps recorded", flush=True)
         return
-    sums = [0.0] * 4
-    counted = 0
-    for ev in _PROFILE_LOG:
-        try:
-            ev[-1].synchronize()
-        except Exception:
-            break
-        for i in range(4):
-            sums[i] += ev[i].elapsed_time(ev[i + 1])
-        counted += 1
-    if counted == 0:
-        print("[profile] no completed steps", flush=True)
-        return
-    total = sum(sums) / counted
-    parts = "  ".join(
-        f"{name}={sums[i] / counted:.2f}ms({100 * sums[i] / counted / total:.0f}%)"
-        for i, name in enumerate(_PROFILE_NAMES)
-    )
-    print(
-        f"[profile] steps={counted} per_step={total:.2f}ms -> {1000 / total:.2f} tok/s\n"
-        f"[profile]   {parts}",
-        flush=True,
-    )
+    for kind in sorted(_PROFILE_LOG):
+        sums = [0.0] * 4
+        counted = 0
+        for ev in _PROFILE_LOG[kind]:
+            try:
+                ev[-1].synchronize()
+            except Exception:
+                break
+            for i in range(4):
+                sums[i] += ev[i].elapsed_time(ev[i + 1])
+            counted += 1
+        if counted == 0:
+            continue
+        total = sum(sums) / counted
+        parts = "  ".join(
+            f"{name}={sums[i] / counted:.3f}ms({100 * sums[i] / counted / total:.0f}%)"
+            for i, name in enumerate(_PROFILE_NAMES)
+        )
+        print(
+            f"[profile:{kind}] layers={counted} sum={total:.2f}ms\n"
+            f"[profile:{kind}]   {parts}",
+            flush=True,
+        )
     _PROFILE_LOG.clear()
 
 
@@ -2207,7 +2207,10 @@ class Qwen4ExpLinearDecoderLayer(
         forward_batch = kwargs.get("forward_batch", None)
 
         _prof = None
-        if _PROFILE_ON and hidden_states.shape[0] <= 8:
+        if _PROFILE_ON and hidden_states.shape[0] <= 32:
+            _PROFILE_LAYER_KIND[:] = [
+                "linear_attn" if hasattr(self, "linear_attn") else "full_attn"
+            ]
             _prof = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
             _prof[0].record()
 
@@ -2236,7 +2239,8 @@ class Qwen4ExpLinearDecoderLayer(
         out = self._run_ffn_stage(hidden_states, forward_batch)
         if _prof is not None:
             _prof[4].record()
-            _PROFILE_LOG.append(_prof)
+            _kind = _PROFILE_LAYER_KIND[0] if _PROFILE_LAYER_KIND else "?"
+            _PROFILE_LOG.setdefault(_kind, []).append(_prof)
         return out
 
 
@@ -2455,9 +2459,16 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
         **kwargs: Any,
     ):
+        _prof = None
+        if _PROFILE_ON and hidden_states.shape[0] <= 32:
+            _PROFILE_LAYER_KIND[:] = ["full_attn"]
+            _prof = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+            _prof[0].record()
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )
+        if _prof is not None:
+            _prof[1].record()
 
         if not forward_batch.forward_mode.is_idle():
             if get_forward().sp_active:
@@ -2478,8 +2489,17 @@ class Qwen4ExpAttentionDecoderLayer(
                     forward_batch=forward_batch,
                 )
 
+        if _prof is not None:
+            _prof[2].record()
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        return self._run_ffn_stage(hidden_states, forward_batch)
+        if _prof is not None:
+            _prof[3].record()
+        out = self._run_ffn_stage(hidden_states, forward_batch)
+        if _prof is not None:
+            _prof[4].record()
+            _kind = _PROFILE_LAYER_KIND[0] if _PROFILE_LAYER_KIND else "?"
+            _PROFILE_LOG.setdefault(_kind, []).append(_prof)
+        return out
 
 
 ALL_DECODER_LAYER_TYPES = {
