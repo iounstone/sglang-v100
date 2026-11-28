@@ -126,7 +126,7 @@ args=(
   --reasoning-parser auto
   --tool-call-parser auto
   --attention-backend tilelang_fa_v100
-  --linear-attn-prefill-backend tilelang
+  --linear-attn-prefill-backend "${FLASH_NEXT_GDN_PREFILL:-triton}"
   --linear-attn-decode-backend triton
   # FP16 KV is the decision of record: on this sparse-attention model a fast
   # sm70 decode kernel reads only the selected top-k K/V, so fp16's 2 bytes/

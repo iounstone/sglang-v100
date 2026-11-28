@@ -2,6 +2,7 @@
 
 import math
 import os
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -9,8 +10,65 @@ from typing import Any, Iterable, Optional, Set, Tuple, Union
 
 import msgspec
 import sympy
+
+# SGLANG_PROFILE_STAGES=1 records per-stage CUDA events for decode batches and
+# dumps the averages when the engine shuts down.
+_PROFILE_ON = os.environ.get("SGLANG_PROFILE_STAGES", "0") == "1"
+_PROFILE_LOG: list = []
+_PROFILE_NAMES = ("ple+prep", "attn", "attn_finish", "ffn")
+
+
+def _profile_report() -> None:
+    """Print the mean per-stage cost of the recorded decode steps."""
+    n = len(_PROFILE_LOG)
+    if n == 0:
+        print("[profile] no decode steps recorded", flush=True)
+        return
+    sums = [0.0] * 4
+    counted = 0
+    for ev in _PROFILE_LOG:
+        try:
+            ev[-1].synchronize()
+        except Exception:
+            break
+        for i in range(4):
+            sums[i] += ev[i].elapsed_time(ev[i + 1])
+        counted += 1
+    if counted == 0:
+        print("[profile] no completed steps", flush=True)
+        return
+    total = sum(sums) / counted
+    parts = "  ".join(
+        f"{name}={sums[i] / counted:.2f}ms({100 * sums[i] / counted / total:.0f}%)"
+        for i, name in enumerate(_PROFILE_NAMES)
+    )
+    print(
+        f"[profile] steps={counted} per_step={total:.2f}ms -> {1000 / total:.2f} tok/s\n"
+        f"[profile]   {parts}",
+        flush=True,
+    )
+    _PROFILE_LOG.clear()
+
+
+def _profile_thread() -> None:
+    import threading
+    import time as _time
+
+    while True:
+        _time.sleep(20.0)
+        if _PROFILE_LOG:
+            _profile_report()
+
+
+if _PROFILE_ON:
+    import threading as _threading
+
+    _threading.Thread(target=_profile_thread, daemon=True).start()
 import torch
 import torch.nn.functional as F
+# Debug switch: sync after every decoder layer (SGLANG_DBG_PER_LAYER=1).
+_sgl_dbg_per_layer = os.environ.get("SGLANG_DBG_PER_LAYER") == "1"
+
 import triton
 import triton.language as tl
 from torch import nn
@@ -140,12 +198,26 @@ def _ple_table_is_fp8(
     return False
 
 
+def _resolve_breakable_forward_batch(forward_batch=None):
+    """The forward batch a PLE break should use.
+
+    The tc_piecewise context only exists for the prefill graph, so a decode
+    break has no context to read and takes the batch passed in by the caller.
+    """
+    if forward_batch is not None:
+        return forward_batch
+    context = get_tc_piecewise_forward_context()
+    if context is None:
+        raise RuntimeError("PLE break has neither a context nor an explicit batch")
+    return context.forward_batch
+
+
 @eager_on_graph(True)
-def _breakable_qsa_indexer(layer, hidden_states, positions, output):
+def _breakable_qsa_indexer(layer, hidden_states, positions, output, forward_batch=None):
     """Writes the top-k into ``output``, the caller's rows of the layer's bridge;
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
-    forward_batch = get_tc_piecewise_forward_context().forward_batch
+    forward_batch = _resolve_breakable_forward_batch(forward_batch)
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -211,27 +283,32 @@ class _BreakablePLEBatch:
 
 @eager_on_graph(True)
 def _breakable_prepare_ple_batch(
-    input_ids, *, ngram_size, ngram_eos_token_id, holder: _BreakablePLEBatch
+    input_ids,
+    *,
+    ngram_size,
+    ngram_eos_token_id,
+    holder: _BreakablePLEBatch,
+    forward_batch=None,
 ):
     holder.batch = _prepare_ple_batch(
         input_ids=input_ids,
-        forward_batch=get_tc_piecewise_forward_context().forward_batch,
+        forward_batch=_resolve_breakable_forward_batch(forward_batch),
         ngram_size=ngram_size,
         ngram_eos_token_id=ngram_eos_token_id,
     )
 
 
 @eager_on_graph(True)
-def _breakable_ple_prefetch(ple, batch):
+def _breakable_ple_prefetch(ple, batch, forward_batch=None):
     ple.start_prefetch(
         batch=batch.batch,
-        forward_batch=get_tc_piecewise_forward_context().forward_batch,
+        forward_batch=_resolve_breakable_forward_batch(forward_batch),
     )
 
 
 @eager_on_graph(True)
-def _breakable_ple_forward(ple, hidden_states, batch, output):
-    forward_batch = get_tc_piecewise_forward_context().forward_batch
+def _breakable_ple_forward(ple, hidden_states, batch, output, forward_batch=None):
+    forward_batch = _resolve_breakable_forward_batch(forward_batch)
     if batch.batch is None:
         # Idle batch replayed as a dummy extend: join the collective, add nothing.
         ple.forward_idle(forward_batch)
@@ -250,10 +327,10 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
 
 
 @eager_on_graph(True)
-def _breakable_commit_ple_batch(batch):
+def _breakable_commit_ple_batch(batch, forward_batch=None):
     _commit_ple_batch(
         batch=batch.batch,
-        forward_batch=get_tc_piecewise_forward_context().forward_batch,
+        forward_batch=_resolve_breakable_forward_batch(forward_batch),
     )
 
 
@@ -1065,10 +1142,27 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # GPU that faults each row's page through the driver (see _gathers_on_host).
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
         self._stages_on_host = (
-            table_path is not None
+            (
+                table_path is not None
+                # The host table can lose its _sglang_ple_file_path (any view()
+                # of the mmap drops it). A host-resident table is still a host
+                # table: on a GPU that cannot dereference host memory the gather
+                # has to be staged whatever built the table.
+                or (
+                    host_table.device.type == "cpu"
+                    and envs.SGLANG_QWEN4_PLE_FORCE_HOST_STAGING.get()
+                )
+            )
             and torch.cuda.is_available()
-            and device_faults_pageable_pages(torch.cuda.current_device())
+            and (
+                device_faults_pageable_pages(torch.cuda.current_device())
+                # SM70 (V100) cannot fault pageable host pages at all, so on such
+                # a device every gather, decode included, must be staged.
+                or envs.SGLANG_QWEN4_PLE_FORCE_HOST_STAGING.get()
+            )
         )
+        if os.environ.get("SGLANG_DBG_PLE") == "1":
+            print(f"[g5] stages={self._stages_on_host} ht_dev={host_table.device} path={table_path is not None} force={envs.SGLANG_QWEN4_PLE_FORCE_HOST_STAGING.get()}", flush=True)
         # The host copy advises its rows' pages through this descriptor first.
         self._table_fd = (
             os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
@@ -1126,6 +1220,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
+            _dbg2 = os.environ.get("SGLANG_DBG_PLE") == "1"
+            if _dbg2:
+                _kind = "mmap" if self._table_fd is not None else "dev"
+                print(f"[g2] stages={self._stages_on_host} on_host={self._gathers_on_host(flat_ids)} ids_cuda={flat_ids.is_cuda} iddev={flat_ids.device} force={envs.SGLANG_QWEN4_PLE_FORCE_HOST_STAGING.get()}", flush=True)
             table, ids = self.weight, flat_ids
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
@@ -1136,6 +1234,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 self._file_prefetcher.enqueue(
                     flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
                 )
+            if os.environ.get("SGLANG_DBG_PLE") == "1":
+                _rows_avail = table.shape[0]
+                _mx = int(ids.max().item()); _mn = int(ids.min().item())
+                _local_max = max(_mx - vocab_start, _mn - vocab_start, 0)
+                _wp = self.weight.data_ptr(); _wn = self.weight.numel()
+                _nb = _wn * self.weight.element_size()
+                _alloc = torch.cuda.memory_allocated()
+                print(f"[g4] wptr=0x{_wp:x} wnumel={_wn} wbytes={_nb/2**30:.2f}GiB cuda_alloc={_alloc/2**30:.2f}GiB dev={self.weight.device} fp8={self.weight.dtype}", flush=True)
+                print(f"[g3] ids_min={_mn} ids_max={_mx} vs={vocab_start} ve={vocab_end} rows_avail={_rows_avail} block_d={self._block_d} emb={self.embedding_dim} local_max={_local_max} ptr_ok={_local_max < _rows_avail}", flush=True)
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
                 table.data_ptr(),
                 ids,
@@ -1155,10 +1262,23 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         whose page the GPU has not mapped is a fault served one at a time, ~0.5 ms per page,
         seconds per prefill chunk. A GPU that reads through the host's page tables (GB10),
         decode-sized gathers and captured ones stay in the kernel."""
+        if not (self._stages_on_host and flat_ids.is_cuda):
+            return False
+        if envs.SGLANG_QWEN4_PLE_FORCE_HOST_STAGING.get():
+            # SM70: the kernel cannot dereference the host table at all, so every
+            # gather is staged, decode-sized ones included. The row-count
+            # heuristic below only decides which side is cheaper on a GPU that
+            # can read host memory.
+            #
+            # Inside a decode CUDA graph capture the gather runs in an eager
+            # break (@eager_on_graph), where host work is legal and the kernel
+            # still must not touch the host table, so staging stays on. Only a
+            # gather that would land in the captured body itself has to fall
+            # back, which cannot happen here because every PLE entry point is
+            # breakable.
+            return True
         return (
-            self._stages_on_host
-            and flat_ids.is_cuda
-            and flat_ids.numel() >= PLE_FILE_PREFETCH_MIN_ROWS
+            flat_ids.numel() >= PLE_FILE_PREFETCH_MIN_ROWS
             and not torch.cuda.is_current_stream_capturing()
         )
 
@@ -1176,7 +1296,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # [rows, row bytes], whatever the dtype.
         table = self.weight.data.view(torch.uint8)
         # The copy below runs on one thread: queue every cold row's read first.
-        advise_rows_willneed(self._table_fd, rows, table.shape[1])
+        if self._table_fd is not None:
+            advise_rows_willneed(self._table_fd, rows, table.shape[1])
         staged = torch.empty(
             (rows.numel(), table.shape[1]), dtype=torch.uint8, pin_memory=True
         )
@@ -1504,6 +1625,12 @@ class Qwen4ExpPLELayer(nn.Module):
         """Gather PLE rows via UVA while the preceding decoder layer runs."""
         if self._prefetch_stream is None:
             return
+        if torch.cuda.is_current_stream_capturing():
+            # A capture must not switch to the prefetch side stream, and the
+            # gather stages rows through the host, which is illegal inside one.
+            # The PLE forward runs inside an eager break (@eager_on_graph), so
+            # skipping the prefetch sends the gather down that path instead.
+            return
         if self._prefetch_state is not None:
             raise RuntimeError("PLE prefetch state was not consumed before reuse")
         if batch is None:
@@ -1530,8 +1657,23 @@ class Qwen4ExpPLELayer(nn.Module):
         stream = self._prefetch_stream
         stream.wait_stream(torch.get_device_module().current_stream())
         lookup_ids.record_stream(stream)
+        _dbg = os.environ.get("SGLANG_DBG_PLE") == "1"
+        if _dbg:
+            _st = "clean"
+            try:
+                torch.cuda.synchronize()
+            except Exception as _e:
+                _st = f"POISONED: {_e}"
+            print(f"[dbg-ple] before gather {_st} ids={tuple(lookup_ids.shape)} out={tuple(output_view.shape)} emb_dim={offloaded_embedding.embedding_dim} block_d={offloaded_embedding._block_d} w={tuple(offloaded_embedding.weight.shape)} wdt={offloaded_embedding.weight.dtype} nh={self.ple_embedding.ngram_heads}", flush=True)
         with torch.get_device_module().stream(stream):
             offloaded_embedding.gather(lookup_ids, out=output_view)
+        if _dbg:
+            _st2 = "clean"
+            try:
+                stream.synchronize()
+            except Exception as _e:
+                _st2 = f"POISONED: {_e}"
+            print(f"[dbg-ple] after gather {_st2}", flush=True)
         self._prefetch_state = prefetched, semantic_tokens, physical_tokens
 
     def _consume_prefetched_embeddings(
@@ -1933,10 +2075,20 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _add_ple_embedding(self, residual: torch.Tensor) -> torch.Tensor:
         forward_batch, ple_batch = self._ple_forward_batch, self._ple_batch
-        if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
+        if is_in_breakable_cuda_graph() and isinstance(
+            ple_batch, _BreakablePLEBatch
+        ):
+            # Decode included: the gather stages rows through the host, which is
+            # illegal inside a captured graph body, so it has to run in the
+            # eager break as well. Idle batches keep the dummy-extend path
+            # below, which never touches the table.
             output = torch.empty_like(residual)
             _breakable_ple_forward(
-                ple=self.ple, hidden_states=residual, batch=ple_batch, output=output
+                ple=self.ple,
+                hidden_states=residual,
+                batch=ple_batch,
+                output=output,
+                forward_batch=forward_batch,
             )
             return output
         if ple_batch is None:
@@ -2054,9 +2206,16 @@ class Qwen4ExpLinearDecoderLayer(
     ):
         forward_batch = kwargs.get("forward_batch", None)
 
+        _prof = None
+        if _PROFILE_ON and hidden_states.shape[0] <= 8:
+            _prof = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+            _prof[0].record()
+
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )
+        if _prof is not None:
+            _prof[1].record()
 
         if not forward_batch.forward_mode.is_idle():
             if get_forward().sp_active:
@@ -2067,9 +2226,18 @@ class Qwen4ExpLinearDecoderLayer(
                 )
             else:
                 hidden_states = self.linear_attn(hidden_states, forward_batch)
+        if _prof is not None:
+            _prof[2].record()
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        return self._run_ffn_stage(hidden_states, forward_batch)
+        if _prof is not None:
+            _prof[3].record()
+
+        out = self._run_ffn_stage(hidden_states, forward_batch)
+        if _prof is not None:
+            _prof[4].record()
+            _PROFILE_LOG.append(_prof)
+        return out
 
 
 class Qwen4ExpAttentionDecoderLayer(
@@ -2132,6 +2300,7 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states=hidden_states,
                 positions=positions,
                 output=output,
+                forward_batch=forward_batch,
             )
             if output is None:  # first run: the break allocated the bridge
                 output = bridges[0][:rows]
@@ -2403,7 +2572,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         breakable_ple = (
             self.has_ple
             and is_in_breakable_cuda_graph()
-            and forward_batch.forward_mode.is_extend()
+            # Decode too: its PLE gather stages rows through the host, which is
+            # illegal inside the captured graph body, so it needs an eager break
+            # exactly like the prefill one.
+            and not _get_ple_forward_mode(forward_batch).is_idle()
         )
         ple_batch = None
         if breakable_ple:
@@ -2413,6 +2585,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 ngram_size=self.ple_ngram_size,
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
                 holder=ple_batch,
+                forward_batch=forward_batch,
             )
         elif self.has_ple:
             ple_batch = _prepare_ple_batch(
@@ -2423,13 +2596,20 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
+        if os.environ.get("SGLANG_DBG_ENTRY") == "1":
+            _entry = "clean"
+            try:
+                torch.cuda.synchronize()
+            except Exception as _e:
+                _entry = f"POISONED: {_e}"
+            print(f"[dbg-entry] forward entry {_entry}", flush=True)
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
                 next_ple = self.layers[i + 1].ple
                 if next_ple is not None:
                     if breakable_ple:
-                        _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
+                        _breakable_ple_prefetch(ple=next_ple, batch=ple_batch, forward_batch=forward_batch)
                     else:
                         next_ple.start_prefetch(
                             batch=ple_batch, forward_batch=forward_batch
@@ -2460,7 +2640,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             normalized_input = norms.output
 
         if breakable_ple:
-            _breakable_commit_ple_batch(batch=ple_batch)
+            _breakable_commit_ple_batch(batch=ple_batch, forward_batch=forward_batch)
         else:
             _commit_ple_batch(batch=ple_batch, forward_batch=forward_batch)
 

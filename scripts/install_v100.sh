@@ -184,8 +184,13 @@ prepare_sparse_repo() {
   fi
 
   # Older git defaults to pattern mode, so ask for cone mode explicitly.
-  git -C "$destination" sparse-checkout init --cone
-  git -C "$destination" sparse-checkout set "$@"
+  # Cone mode only accepts directories; git 2.43 rejects the file "LICENSE".
+  # Fall back to pattern mode and add non-directory paths as-is.
+  git -C "$destination" sparse-checkout init --cone || true
+  if ! git -C "$destination" sparse-checkout set "$@" 2>/dev/null; then
+    git -C "$destination" sparse-checkout init --no-cone
+    git -C "$destination" sparse-checkout set --skip-checks "$@"
+  fi
   if [[ "$(git -C "$destination" rev-parse HEAD 2>/dev/null || true)" != "$rev" ]]; then
     git -C "$destination" fetch origin "$rev"
     git -C "$destination" checkout --detach "$rev"
@@ -262,7 +267,7 @@ for root in site.getsitepackages():
     for artifact in (Path(root) / "sgl_kernel").glob("*/common_ops*.so"):
         artifact.unlink()
 PY
-export CMAKE_ARGS="-DSGL_KERNEL_V100_ONLY=ON -DSGL_KERNEL_COMPILE_THREADS=$NVCC_THREADS"
+export CMAKE_ARGS="-DSGL_KERNEL_V100_ONLY=ON -DSGL_KERNEL_COMPILE_THREADS=$NVCC_THREADS ${SGLANG_KERNEL_EXTRA_CMAKE_ARGS:-}"
 python -m pip install --no-deps --no-build-isolation \
   "$REPO_ROOT/python/sglang/kernels/aot"
 
@@ -275,6 +280,40 @@ export MARLIN_V100_REPO="${MARLIN_V100_REPO:-$DEPS_ROOT/marlin-v100}"
 export MARLIN_V100_REF="${MARLIN_V100_REF:-6d72a49939701d26b15b617a4cd2423174adb2d1}"
 bash "$REPO_ROOT/scripts/setup_v100_marlin.sh"
 
+log "Patching SM70 CUDA-IPC custom-allreduce for tvm_ffi >= 0.1.11"
+# tvm::ffi::get<I>() deduction breaks because Array carries a hidden allocator
+# template argument in tvm_ffi 0.1.11, which is what the SM70 wheel pins. Without
+# this patch sgl_kernel_jit_cuda_ipc fails to build and TP allreduce silently
+# falls back to NCCL (~15-27% slower single stream on 4xV100 TP4).
+python - <<'PYPATCH'
+import sys
+from pathlib import Path
+
+ipc = Path(
+    "/data/sglang-sxm2/python/sglang/kernels/jit/csrc/distributed/ipc.cuh"
+)
+if not ipc.exists():
+    print(f"ipc.cuh not found at {ipc}; skipping")
+    sys.exit(0)
+s = ipc.read_text()
+if "pair.template get<0>()" in s:
+    print("OK   ipc.cuh: already patched")
+    sys.exit(0)
+old = """    for (const auto& pair : handles) {
+      const auto ipc_handle = to_ipc_handle(get<0>(pair));
+      const auto offset = get<1>(pair);"""
+new = """    for (const auto& pair : handles) {
+      // tvm_ffi >= 0.1.11: Array carries a hidden allocator template arg, so the
+      // free function tvm::ffi::get<I>(const Tuple<Types...>&) fails to deduce.
+      // Call the member template instead, which needs no deduction.
+      const auto ipc_handle = to_ipc_handle(pair.template get<0>());
+      const auto offset = pair.template get<1>();"""
+if old not in s:
+    print("WARN ipc.cuh: anchor not found; left unchanged")
+    sys.exit(0)
+ipc.write_text(s.replace(old, new, 1))
+print("OK   ipc.cuh: member-get patch applied")
+PYPATCH
 log "Running SM70 smoke checks and precompiling first-chat sampling"
 if ! SGLANG_V100_FLASHINFER_DIR="$FLASHINFER_DIR" \
   bash "$REPO_ROOT/scripts/smoke_v100.sh"; then

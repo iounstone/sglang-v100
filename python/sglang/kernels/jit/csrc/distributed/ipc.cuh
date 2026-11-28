@@ -80,8 +80,11 @@ struct IPCManager : public tvm::ffi::Object {
     tvm::ffi::Array<uintptr_t> result;
     result.reserve(handles.size());
     for (const auto& pair : handles) {
-      const auto ipc_handle = to_ipc_handle(get<0>(pair));
-      const auto offset = get<1>(pair);
+      // tvm_ffi >= 0.1.11: Array carries a hidden allocator template arg, so the
+      // free function tvm::ffi::get<I>(const Tuple<Types...>&) fails to deduce.
+      // Call the member template instead, which needs no deduction.
+      const auto ipc_handle = to_ipc_handle(pair.template get<0>());
+      const auto offset = pair.template get<1>();
       result.push_back(open_handle(ipc_handle) + offset);
     }
     return result;

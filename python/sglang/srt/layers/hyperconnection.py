@@ -78,6 +78,20 @@ class GroupedGemmaRMSNorm(nn.Module):
                 grouped_gemma_rmsnorm,
             )
 
+            import os as _os
+            if _os.environ.get("SGLANG_DBG_NORM") == "1":
+                # Probe: is the context already poisoned before this kernel runs?
+                _pre = "clean"
+                try:
+                    torch.cuda.synchronize()
+                except Exception as _e:
+                    _pre = f"POISONED: {_e}"
+                print(
+                    f"[dbg-norm] x={tuple(x.shape)} contig={x.is_contiguous()} "
+                    f"dtype={x.dtype} | w={tuple(self.weight.shape)} "
+                    f"gs={self._jit_group_size} jit={self.group_size} | pre={_pre}",
+                    flush=True,
+                )
             return grouped_gemma_rmsnorm(
                 x, self.weight, self._jit_group_size, self.variance_epsilon
             )

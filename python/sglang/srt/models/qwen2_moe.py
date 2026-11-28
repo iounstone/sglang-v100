@@ -843,6 +843,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 staged = True
         # ===== END TO BE REFACTORED ====
 
+        # During CUDA graph capture the side stream has to be joined to the
+        # capture graph explicitly, otherwise switching to it invalidates the
+        # capture (cudaErrorStreamCaptureInvalidated). Same pattern as
+        # qk_norm_with_rotary / bailing_moe_linear.
+        if get_is_capture_mode():
+            capture_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(capture_stream)
         with torch.cuda.stream(self.alt_stream):
             router_output = self._forward_router_experts(hidden_states)
 

@@ -329,6 +329,11 @@ class Envs:
     # sizes the KV pool. Cap its resident set; 0 disables the trim.
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
+
+    # SM70/V100: the device cannot read pageable host memory at all, so every
+    # PLE gather (decode included) has to be staged through pinned memory.
+    SGLANG_QWEN4_PLE_FORCE_HOST_STAGING = EnvBool(False)
+
     # Qwen4-Exp PLE and HiCache host slabs of at least 1 GiB prefer the
     # boot-reserved 1 GiB hugetlb pool, on the GPU's NUMA node when that node
     # has enough free pages. Machines without the pool, or with too few free
@@ -1815,6 +1820,12 @@ class Envs:
     SGLANG_OPT_SM70_QSA_BLOCK_DECODE = EnvBool(True)
     SGLANG_SM70_QSA_COMBINE = EnvBool(True)
     SGLANG_SM70_QSA_DRAFT_EXTEND_GRAPH = EnvBool(True)
+    # SM70 QSA prefill: run the Indexer's token selection through the
+    # Flash-V100 grouped Page4 tensor-core kernel instead of the scalar
+    # CUDA sparse route. Measured 3.3-3.7x faster per full-attention
+    # layer at 7K-14K rows on 4xV100 TP4; falls back silently when the
+    # operator, ABI, or shape contract is not met.
+    SGLANG_SM70_QSA_PAGE4 = EnvBool(False)
     # Native split-KV decode for group-4 D256 attention over fp16 KV at any batch
     # size (SenseNova-Loop-9B at TP 4). 0 falls back to Triton split-K for comparisons.
     SGLANG_SM70_FP16_GROUPED_DECODE = EnvBool(True)

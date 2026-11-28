@@ -1928,6 +1928,18 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._can_use_sm70_sparse_prefill(
             q, k_buffer, v_buffer, forward_batch, topk_indices
         ):
+            page4 = self._try_sm70_page4_prefill(
+                q,
+                k_buffer,
+                v_buffer,
+                topk_indices,
+                forward_batch,
+                extend_lens,
+                layer.scaling,
+                num_output_rows,
+            )
+            if page4 is not None:
+                return page4
             from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
                 sm70_cuda_qsa_prefill,
             )
@@ -2167,6 +2179,94 @@ class QwenSparseAttnBackend(AttentionBackend):
         if not outputs:
             return q.new_empty(q.shape)
         return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def _try_sm70_page4_prefill(
+        self,
+        q,
+        k_buffer,
+        v_buffer,
+        topk_indices,
+        forward_batch,
+        extend_lens,
+        scaling,
+        num_output_rows,
+    ):
+        """Grouped Page4 tensor-core route; None when unavailable."""
+        from sglang.srt.layers.attention import qsa_page4_sm70
+
+        if not qsa_page4_sm70.page4_enabled():
+            return None
+        page_size = int(self.token_to_kv_pool.page_size)
+        if page_size % 4 or q.shape[1] != 6:
+            return None
+        if topk_indices.shape[1] != qsa_page4_sm70._SELECTION_WIDTH:
+            return None
+        rows = q.shape[0]
+        if rows % qsa_page4_sm70._QUERIES_PER_GROUP:
+            return None
+        seq_lens = forward_batch.seq_lens
+        max_pages = (
+            int(seq_lens.max().item()) + page_size - 1
+        ) // page_size
+        if max_pages <= 0:
+            return None
+        req_indices = forward_batch.req_pool_indices
+        block_table = qsa_page4_sm70.block_table_from_req_to_token(
+            self.req_to_token_pool.req_to_token,
+            req_indices,
+            max_pages,
+            page_size,
+        )
+        token_to_req = qsa_page4_sm70.token_to_req_from_extend(
+            torch.as_tensor(
+                extend_lens, device=q.device, dtype=torch.int32
+            ),
+            rows,
+        )
+        # Positions are global within each sequence: a chunked prefill block
+        # starts at its prefix length.
+        extend_dev = torch.as_tensor(
+            extend_lens, device=q.device, dtype=torch.int64
+        )
+        prefix_dev = (
+            forward_batch.seq_lens[: extend_dev.shape[0]].to(torch.int64)
+            - extend_dev
+        )
+        starts = torch.repeat_interleave(prefix_dev, extend_dev)[:rows]
+        local = torch.arange(rows, device=q.device, dtype=torch.int64) - (
+            torch.repeat_interleave(
+                torch.cumsum(extend_dev, 0) - extend_dev, extend_dev
+            )[:rows]
+        )
+        query_positions = starts + local
+        # The plan is layer independent; key it on the extend step itself so
+        # all full-attention layers of one step reuse a single planning pass.
+        batch_key = (
+            id(forward_batch),
+            int(topk_indices.shape[0]),
+            int(topk_indices.data_ptr() & 0xFFFFFFFF),
+        )
+        if qsa_page4_sm70._stats_on():
+            qsa_page4_sm70.maybe_log_stats(rows)
+        output = qsa_page4_sm70.page4_attention(
+            q,
+            k_buffer,
+            v_buffer,
+            topk_indices,
+            block_table,
+            token_to_req,
+            query_positions,
+            seq_lens[: req_indices.shape[0]],
+            float(scaling),
+            "auto",
+            1.0,
+            1.0,
+            page_size,
+            batch_key,
+        )
+        if output is None:
+            return None
+        return self._pad_extend_output(output, num_output_rows)
 
     @staticmethod
     def _can_use_sm70_sparse_prefill(
